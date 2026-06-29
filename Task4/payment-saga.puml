@@ -1,0 +1,169 @@
+@startuml
+title OrchestrPay Payment Saga
+
+start
+
+partition "User" {
+  :Initiate payment;
+}
+
+partition "Payment Saga Orchestrator" {
+  :Create payment;
+  :Create Saga instance;
+  :Save Saga state = PAYMENT_CREATED;
+}
+
+partition "Payment Service" {
+  :Debit customer funds\n(idempotency key);
+}
+
+if (Debit succeeded?) then (no)
+  partition "Payment Saga Orchestrator" {
+    :Save Saga state = REJECTED;
+  }
+  partition "Notification Service" {
+    :Notify customer\npayment rejected;
+  }
+  stop
+else (yes)
+  partition "Payment Saga Orchestrator" {
+    :Save Saga state = DEBITED;
+  }
+endif
+
+partition "Payment Saga Orchestrator" {
+  :Save Saga state = FRAUD_CHECK_PENDING;
+}
+
+repeat
+  partition "FraudCheck / External Checks" {
+    :Request antifraud,\ncompliance and limits checks\n(timeout/retry/idempotency key);
+  }
+repeat while (External API timeout\nor temporary error?) is (retry) not (response received)
+
+if (Antifraud result is allow?) then (allow)
+  partition "Payment Saga Orchestrator" {
+    :Save Saga state = APPROVED;
+  }
+elseif (Antifraud result is deny?) then (deny)
+  partition "Payment Saga Orchestrator" {
+    :Save Saga state = REJECTED;
+    :Start compensation path;
+  }
+  partition "Payment Service" {
+    repeat
+      :Refund customer funds\n(idempotency key);
+    repeat while (Refund temporary error?) is (retry) not (refund done)
+  }
+  if (Refund retries exhausted?) then (yes)
+    partition "Payment Saga Orchestrator" {
+      :Save Saga state = INCIDENT_REQUIRED;
+    }
+    stop
+  else (no)
+    partition "Payment Saga Orchestrator" {
+      :Save Saga state = REFUNDED;
+      :Block suspicious transaction;
+      :Save Saga state = BLOCKED;
+    }
+    partition "Notification Service" {
+      :Notify customer\nrefund and block;
+      :Notify security\nsuspicious transaction;
+    }
+    stop
+  endif
+else (manual review)
+  partition "Payment Saga Orchestrator" {
+    :Save Saga state = MANUAL_REVIEW_PENDING;
+    :Wait manual review\nup to 20 minutes;
+  }
+  if (Manual review result is allow?) then (allow)
+    partition "Payment Saga Orchestrator" {
+      :Save Saga state = APPROVED;
+    }
+  elseif (Manual review result is deny?) then (deny)
+    partition "Payment Saga Orchestrator" {
+      :Save Saga state = REJECTED;
+      :Start compensation path;
+    }
+    partition "Payment Service" {
+      repeat
+        :Refund customer funds\n(idempotency key);
+      repeat while (Refund temporary error?) is (retry) not (refund done)
+    }
+    if (Refund retries exhausted?) then (yes)
+      partition "Payment Saga Orchestrator" {
+        :Save Saga state = INCIDENT_REQUIRED;
+      }
+      stop
+    else (no)
+      partition "Payment Saga Orchestrator" {
+        :Save Saga state = REFUNDED;
+        :Block suspicious transaction;
+        :Save Saga state = BLOCKED;
+      }
+      partition "Notification Service" {
+        :Notify customer\nrefund and block;
+        :Notify security\nsuspicious transaction;
+      }
+      stop
+    endif
+  else (timeout / cut-off)
+    partition "Payment Saga Orchestrator" {
+      :Cut-off timer expired;
+      :Default allow;
+      :Save Saga state = CUTOFF_APPROVED;
+    }
+  endif
+endif
+
+partition "Payment Saga Orchestrator" {
+  if (Error after debit\nbefore pivot point?) then (yes)
+    :Save Saga state = REFUND_IN_PROGRESS;
+  else (no)
+    :Pivot point:\ntransfer decision committed;
+  endif
+}
+
+if (Need refund?) then (yes)
+  partition "Payment Service" {
+    repeat
+      :Refund customer funds\n(idempotency key);
+    repeat while (Refund temporary error?) is (retry) not (refund done)
+  }
+  if (Refund retries exhausted?) then (yes)
+    partition "Payment Saga Orchestrator" {
+      :Save Saga state = INCIDENT_REQUIRED;
+    }
+    stop
+  else (no)
+    partition "Payment Saga Orchestrator" {
+      :Save Saga state = REFUNDED;
+    }
+    partition "Notification Service" {
+      :Notify customer\nrefund completed;
+    }
+    stop
+  endif
+else (no)
+  partition "Payment Service" {
+    :Transfer money to counterparty\n(idempotency key);
+  }
+  if (Transfer success?) then (yes)
+    partition "Payment Saga Orchestrator" {
+      :Save Saga state = COMPLETED;
+    }
+    partition "Notification Service" {
+      :Notify customer\npayment completed;
+    }
+    stop
+  else (temporary error)
+    partition "Payment Saga Orchestrator" {
+      :Retry transfer with same\nidempotency key;
+      :Escalate if result cannot be confirmed;
+    }
+    stop
+  endif
+endif
+
+@enduml

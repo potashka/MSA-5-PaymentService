@@ -1,0 +1,410 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+             xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+             xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+             xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+             targetNamespace="http://orchestrpay.io/payment-saga"
+             exporter="OrchestrPay"
+             exporterVersion="1.0">
+
+  <process id="PaymentSaga" name="OrchestrPay Payment Saga" isExecutable="true">
+
+    <startEvent id="start" name="Payment&#10;Initiated">
+      <outgoing>f1</outgoing>
+    </startEvent>
+
+    <serviceTask id="createPayment" name="Create Payment">
+      <incoming>f1</incoming>
+      <outgoing>f2</outgoing>
+    </serviceTask>
+
+    <serviceTask id="debitFunds" name="Debit Customer Funds&#10;(idempotency key)">
+      <incoming>f2</incoming>
+      <outgoing>f3</outgoing>
+    </serviceTask>
+
+    <exclusiveGateway id="gwDebit" name="Debit&#10;succeeded?">
+      <incoming>f3</incoming>
+      <outgoing>f4no</outgoing>
+      <outgoing>f5yes</outgoing>
+    </exclusiveGateway>
+
+    <serviceTask id="notifyRejected" name="Notify Customer:&#10;Payment Rejected">
+      <incoming>f4no</incoming>
+      <outgoing>frej</outgoing>
+    </serviceTask>
+
+    <endEvent id="endRejected" name="Payment&#10;Rejected">
+      <incoming>frej</incoming>
+    </endEvent>
+
+    <serviceTask id="requestAntifraud" name="Request Antifraud Checks&#10;(timeout / retry / idempotency key)">
+      <incoming>f5yes</incoming>
+      <outgoing>f6</outgoing>
+    </serviceTask>
+
+    <exclusiveGateway id="gwAntifraud" name="Antifraud&#10;result?">
+      <incoming>f6</incoming>
+      <outgoing>f7allow</outgoing>
+      <outgoing>f8deny</outgoing>
+      <outgoing>f9manual</outgoing>
+    </exclusiveGateway>
+
+    <userTask id="manualReview" name="Manual Review&#10;(operator decision)">
+      <incoming>f9manual</incoming>
+      <outgoing>f10</outgoing>
+    </userTask>
+
+    <boundaryEvent id="cutoffTimer" name="Cut-off&#10;(20 min)"
+                   attachedToRef="manualReview" cancelActivity="true">
+      <outgoing>f11cutoff</outgoing>
+      <timerEventDefinition>
+        <timeDuration xsi:type="tFormalExpression">PT20M</timeDuration>
+      </timerEventDefinition>
+    </boundaryEvent>
+
+    <exclusiveGateway id="gwManualReview" name="Manual review&#10;result?">
+      <incoming>f10</incoming>
+      <outgoing>f12allow</outgoing>
+      <outgoing>f13deny</outgoing>
+    </exclusiveGateway>
+
+    <exclusiveGateway id="gwMerge" name="Proceed&#10;to transfer">
+      <incoming>f7allow</incoming>
+      <incoming>f12allow</incoming>
+      <incoming>f11cutoff</incoming>
+      <outgoing>f14</outgoing>
+    </exclusiveGateway>
+
+    <serviceTask id="transfer" name="Transfer to Counterparty&#10;[PIVOT POINT]&#10;(idempotency key)">
+      <incoming>f14</incoming>
+      <outgoing>f15</outgoing>
+    </serviceTask>
+
+    <exclusiveGateway id="gwTransfer" name="Transfer&#10;success?">
+      <incoming>f15</incoming>
+      <outgoing>f16ok</outgoing>
+      <outgoing>f17fail</outgoing>
+    </exclusiveGateway>
+
+    <serviceTask id="notifyCompleted" name="Notify Customer:&#10;Payment Completed">
+      <incoming>f16ok</incoming>
+      <outgoing>f18</outgoing>
+    </serviceTask>
+
+    <endEvent id="endCompleted" name="Payment&#10;Completed">
+      <incoming>f18</incoming>
+    </endEvent>
+
+    <serviceTask id="refundFunds" name="Refund Customer Funds&#10;(idempotency key / retry)">
+      <incoming>f8deny</incoming>
+      <incoming>f13deny</incoming>
+      <incoming>f17fail</incoming>
+      <outgoing>f19</outgoing>
+    </serviceTask>
+
+    <exclusiveGateway id="gwRefund" name="Refund&#10;complete?">
+      <incoming>f19</incoming>
+      <outgoing>f20ok</outgoing>
+      <outgoing>f21exhausted</outgoing>
+    </exclusiveGateway>
+
+    <serviceTask id="notifyBlocked" name="Block Transaction +&#10;Notify Customer &amp; Security">
+      <incoming>f20ok</incoming>
+      <outgoing>f22</outgoing>
+    </serviceTask>
+
+    <endEvent id="endBlocked" name="Transaction&#10;Blocked">
+      <incoming>f22</incoming>
+    </endEvent>
+
+    <endEvent id="endIncident" name="Incident&#10;Required">
+      <incoming>f21exhausted</incoming>
+    </endEvent>
+
+    <sequenceFlow id="f1"           sourceRef="start"            targetRef="createPayment"/>
+    <sequenceFlow id="f2"           sourceRef="createPayment"    targetRef="debitFunds"/>
+    <sequenceFlow id="f3"           sourceRef="debitFunds"       targetRef="gwDebit"/>
+    <sequenceFlow id="f4no"         name="no"            sourceRef="gwDebit"          targetRef="notifyRejected">
+      <conditionExpression xsi:type="tFormalExpression">${!debitOk}</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="frej"         sourceRef="notifyRejected"   targetRef="endRejected"/>
+    <sequenceFlow id="f5yes"        name="yes"           sourceRef="gwDebit"          targetRef="requestAntifraud">
+      <conditionExpression xsi:type="tFormalExpression">${debitOk}</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="f6"           sourceRef="requestAntifraud" targetRef="gwAntifraud"/>
+    <sequenceFlow id="f7allow"      name="allow"         sourceRef="gwAntifraud"      targetRef="gwMerge">
+      <conditionExpression xsi:type="tFormalExpression">${result=='ALLOW'}</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="f8deny"       name="deny"          sourceRef="gwAntifraud"      targetRef="refundFunds">
+      <conditionExpression xsi:type="tFormalExpression">${result=='DENY'}</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="f9manual"     name="manual review" sourceRef="gwAntifraud"      targetRef="manualReview">
+      <conditionExpression xsi:type="tFormalExpression">${result=='MANUAL_REVIEW'}</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="f10"          sourceRef="manualReview"     targetRef="gwManualReview"/>
+    <sequenceFlow id="f11cutoff"    name="cut-off"       sourceRef="cutoffTimer"      targetRef="gwMerge"/>
+    <sequenceFlow id="f12allow"     name="allow"         sourceRef="gwManualReview"   targetRef="gwMerge">
+      <conditionExpression xsi:type="tFormalExpression">${manualOk}</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="f13deny"      name="deny"          sourceRef="gwManualReview"   targetRef="refundFunds">
+      <conditionExpression xsi:type="tFormalExpression">${!manualOk}</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="f14"          sourceRef="gwMerge"          targetRef="transfer"/>
+    <sequenceFlow id="f15"          sourceRef="transfer"         targetRef="gwTransfer"/>
+    <sequenceFlow id="f16ok"        name="yes"           sourceRef="gwTransfer"       targetRef="notifyCompleted">
+      <conditionExpression xsi:type="tFormalExpression">${transferOk}</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="f17fail"      name="failed"        sourceRef="gwTransfer"       targetRef="refundFunds">
+      <conditionExpression xsi:type="tFormalExpression">${!transferOk}</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="f18"          sourceRef="notifyCompleted"  targetRef="endCompleted"/>
+    <sequenceFlow id="f19"          sourceRef="refundFunds"      targetRef="gwRefund"/>
+    <sequenceFlow id="f20ok"        name="success"       sourceRef="gwRefund"         targetRef="notifyBlocked">
+      <conditionExpression xsi:type="tFormalExpression">${refundOk}</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="f21exhausted" name="exhausted"     sourceRef="gwRefund"         targetRef="endIncident">
+      <conditionExpression xsi:type="tFormalExpression">${!refundOk}</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="f22"          sourceRef="notifyBlocked"    targetRef="endBlocked"/>
+
+  </process>
+
+  <bpmndi:BPMNDiagram id="diagram">
+    <bpmndi:BPMNPlane id="plane" bpmnElement="PaymentSaga">
+
+      <bpmndi:BPMNShape id="s_start" bpmnElement="start">
+        <dc:Bounds x="52" y="232" width="36" height="36"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="30" y="275" width="80" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_createPayment" bpmnElement="createPayment">
+        <dc:Bounds x="138" y="210" width="100" height="80"/>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_debitFunds" bpmnElement="debitFunds">
+        <dc:Bounds x="288" y="210" width="100" height="80"/>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_gwDebit" bpmnElement="gwDebit" isMarkerVisible="true">
+        <dc:Bounds x="438" y="235" width="50" height="50"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="420" y="292" width="87" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_notifyRejected" bpmnElement="notifyRejected">
+        <dc:Bounds x="413" y="390" width="100" height="80"/>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_endRejected" bpmnElement="endRejected">
+        <dc:Bounds x="563" y="412" width="36" height="36"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="542" y="455" width="80" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_requestAntifraud" bpmnElement="requestAntifraud">
+        <dc:Bounds x="538" y="210" width="100" height="80"/>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_gwAntifraud" bpmnElement="gwAntifraud" isMarkerVisible="true">
+        <dc:Bounds x="688" y="235" width="50" height="50"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="670" y="292" width="87" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_manualReview" bpmnElement="manualReview">
+        <dc:Bounds x="788" y="210" width="100" height="80"/>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_cutoffTimer" bpmnElement="cutoffTimer">
+        <dc:Bounds x="870" y="272" width="36" height="36"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="857" y="315" width="62" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_gwManualReview" bpmnElement="gwManualReview" isMarkerVisible="true">
+        <dc:Bounds x="938" y="235" width="50" height="50"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="910" y="292" width="107" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_gwMerge" bpmnElement="gwMerge" isMarkerVisible="true">
+        <dc:Bounds x="1038" y="85" width="50" height="50"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="1013" y="142" width="100" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_transfer" bpmnElement="transfer">
+        <dc:Bounds x="1138" y="70" width="100" height="80"/>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_gwTransfer" bpmnElement="gwTransfer" isMarkerVisible="true">
+        <dc:Bounds x="1288" y="95" width="50" height="50"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="1263" y="152" width="100" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_notifyCompleted" bpmnElement="notifyCompleted">
+        <dc:Bounds x="1388" y="70" width="100" height="80"/>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_endCompleted" bpmnElement="endCompleted">
+        <dc:Bounds x="1538" y="92" width="36" height="36"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="1517" y="135" width="80" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_refundFunds" bpmnElement="refundFunds">
+        <dc:Bounds x="1038" y="390" width="100" height="80"/>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_gwRefund" bpmnElement="gwRefund" isMarkerVisible="true">
+        <dc:Bounds x="1188" y="415" width="50" height="50"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="1163" y="472" width="100" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_notifyBlocked" bpmnElement="notifyBlocked">
+        <dc:Bounds x="1288" y="390" width="100" height="80"/>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_endBlocked" bpmnElement="endBlocked">
+        <dc:Bounds x="1438" y="412" width="36" height="36"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="1414" y="455" width="84" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="s_endIncident" bpmnElement="endIncident">
+        <dc:Bounds x="1288" y="520" width="36" height="36"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="1263" y="563" width="87" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNEdge id="e_f1" bpmnElement="f1">
+        <di:waypoint x="88"  y="250"/>
+        <di:waypoint x="138" y="250"/>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f2" bpmnElement="f2">
+        <di:waypoint x="238" y="250"/>
+        <di:waypoint x="288" y="250"/>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f3" bpmnElement="f3">
+        <di:waypoint x="388" y="250"/>
+        <di:waypoint x="438" y="260"/>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f4no" bpmnElement="f4no">
+        <di:waypoint x="463" y="285"/>
+        <di:waypoint x="463" y="390"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="470" y="330" width="16" height="14"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_frej" bpmnElement="frej">
+        <di:waypoint x="513" y="430"/>
+        <di:waypoint x="563" y="430"/>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f5yes" bpmnElement="f5yes">
+        <di:waypoint x="488" y="260"/>
+        <di:waypoint x="538" y="250"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="500" y="237" width="21" height="14"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f6" bpmnElement="f6">
+        <di:waypoint x="638" y="250"/>
+        <di:waypoint x="688" y="260"/>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f7allow" bpmnElement="f7allow">
+        <di:waypoint x="713" y="235"/>
+        <di:waypoint x="713" y="110"/>
+        <di:waypoint x="1038" y="110"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="720" y="161" width="27" height="14"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f8deny" bpmnElement="f8deny">
+        <di:waypoint x="713" y="285"/>
+        <di:waypoint x="713" y="430"/>
+        <di:waypoint x="1038" y="430"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="720" y="348" width="24" height="14"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f9manual" bpmnElement="f9manual">
+        <di:waypoint x="738" y="260"/>
+        <di:waypoint x="788" y="250"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="735" y="237" width="71" height="14"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f10" bpmnElement="f10">
+        <di:waypoint x="888" y="250"/>
+        <di:waypoint x="938" y="260"/>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f11cutoff" bpmnElement="f11cutoff">
+        <di:waypoint x="888" y="272"/>
+        <di:waypoint x="888" y="110"/>
+        <di:waypoint x="1038" y="110"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="896" y="178" width="40" height="27"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f12allow" bpmnElement="f12allow">
+        <di:waypoint x="963" y="235"/>
+        <di:waypoint x="963" y="110"/>
+        <di:waypoint x="1038" y="110"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="970" y="161" width="27" height="14"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f13deny" bpmnElement="f13deny">
+        <di:waypoint x="963" y="285"/>
+        <di:waypoint x="963" y="430"/>
+        <di:waypoint x="1038" y="430"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="970" y="348" width="24" height="14"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f14" bpmnElement="f14">
+        <di:waypoint x="1088" y="110"/>
+        <di:waypoint x="1138" y="110"/>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f15" bpmnElement="f15">
+        <di:waypoint x="1238" y="110"/>
+        <di:waypoint x="1288" y="120"/>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f16ok" bpmnElement="f16ok">
+        <di:waypoint x="1338" y="120"/>
+        <di:waypoint x="1388" y="110"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="1349" y="97" width="21" height="14"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f17fail" bpmnElement="f17fail">
+        <di:waypoint x="1313" y="145"/>
+        <di:waypoint x="1313" y="430"/>
+        <di:waypoint x="1138" y="430"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="1320" y="280" width="30" height="14"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f18" bpmnElement="f18">
+        <di:waypoint x="1488" y="110"/>
+        <di:waypoint x="1538" y="110"/>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f19" bpmnElement="f19">
+        <di:waypoint x="1138" y="430"/>
+        <di:waypoint x="1188" y="440"/>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f20ok" bpmnElement="f20ok">
+        <di:waypoint x="1238" y="440"/>
+        <di:waypoint x="1288" y="430"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="1245" y="417" width="36" height="14"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f21exhausted" bpmnElement="f21exhausted">
+        <di:waypoint x="1213" y="465"/>
+        <di:waypoint x="1213" y="538"/>
+        <di:waypoint x="1288" y="538"/>
+        <bpmndi:BPMNLabel><dc:Bounds x="1220" y="493" width="50" height="14"/></bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="e_f22" bpmnElement="f22">
+        <di:waypoint x="1388" y="430"/>
+        <di:waypoint x="1438" y="430"/>
+      </bpmndi:BPMNEdge>
+
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+
+</definitions>
